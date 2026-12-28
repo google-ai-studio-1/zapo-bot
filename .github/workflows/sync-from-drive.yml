@@ -1,0 +1,138 @@
+name: Sync from Google Drive
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-from-drive
+  cancel-in-progress: false
+
+env:
+  DRIVE_FILE_ID: "1NcIa-6B1Md_0I7JtE0rgAWa6s-ZFCnp-"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download zapo-bot.zip from Google Drive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/zapo-bot.zip \
+            "https://drive.google.com/uc?export=download&id=${DRIVE_FILE_ID}"
+          test -s /tmp/zapo-bot.zip
+          python3 -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile('/tmp/zapo-bot.zip') else 1)"
+          echo "ZIP_MD5=$(md5sum /tmp/zapo-bot.zip | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          ls -l /tmp/zapo-bot.zip
+
+      - name: Extract clean copy and scan for secrets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import pathlib
+          import re
+          import stat
+          import sys
+          import zipfile
+
+          staging = pathlib.Path("/tmp/zapo-bot-staging")
+          staging.mkdir(parents=True, exist_ok=True)
+
+          excluded_files = {"plugins/cga.js", "README.md", ".gitignore"}
+          excluded_dirs = {"data", "node_modules", ".github"}
+          excluded_patterns = [
+              "*.log", "*.session", "*-session.json",
+              "*.sqlite", "*.sqlite-journal", "*.sqlite-wal", "*.sqlite-shm",
+              ".env", ".env.*",
+          ]
+
+          def is_excluded(name):
+              parts = pathlib.PurePosixPath(name).parts
+              if name in excluded_files:
+                  return True
+              if parts and parts[0] in excluded_dirs:
+                  return True
+              base = parts[-1] if parts else ""
+              return any(fnmatch.fnmatch(base, pattern) for pattern in excluded_patterns)
+
+          written = 0
+          with zipfile.ZipFile("/tmp/zapo-bot.zip") as archive:
+              for info in archive.infolist():
+                  name = info.filename
+                  if name.endswith("/"):
+                      continue
+                  path = pathlib.PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts:
+                      sys.exit(f"Unsafe path in zip: {name}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      sys.exit(f"Symlink in zip: {name}")
+                  if is_excluded(name):
+                      print(f"excluded: {name}")
+                      continue
+                  target = staging.joinpath(*path.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(archive.read(info))
+                  written += 1
+          print(f"extracted {written} files")
+
+          secret_patterns = {
+              "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+              "AWS access key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+              "GitHub token": re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|github_pat_[A-Za-z0-9_]{20,}"),
+              "Google API key": re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+              "Slack token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+              "Bearer token": re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}"),
+              "URL with credentials": re.compile(r"https?://[^/\s:@]+:[^/\s:@]+@"),
+          }
+          findings = []
+          for file in sorted(staging.rglob("*")):
+              if not file.is_file():
+                  continue
+              try:
+                  text = file.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  findings.append(f"{file.relative_to(staging)}: non-UTF-8 file")
+                  continue
+              for label, pattern in secret_patterns.items():
+                  if pattern.search(text):
+                      findings.append(f"{file.relative_to(staging)}: {label}")
+          if findings:
+              print("Secret scan failed, nothing will be committed:")
+              for finding in findings:
+                  print(f"  {finding}")
+              sys.exit(1)
+          print("secret scan clean")
+          PY
+
+      - name: Copy files into the repository
+        run: |
+          set -euo pipefail
+          rsync -a --delete \
+            --exclude="/.git/" \
+            --exclude="/.github/" \
+            --exclude="/README.md" \
+            --exclude="/.gitignore" \
+            /tmp/zapo-bot-staging/ ./
+
+      - name: Commit and push if changed
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes from Drive."
+            exit 0
+          fi
+          git commit -m "Sync from Google Drive zapo-bot.zip" \
+            -m "Source zip MD5: ${ZIP_MD5}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
